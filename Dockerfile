@@ -9,17 +9,22 @@ FROM maven:3.9.16-eclipse-temurin-21 AS build
 WORKDIR /workspace
 
 COPY pom.xml ./
+# Plugins are named by groupId:artifactId, version from the Spring Boot parent:
+# a prefix such as dependency: makes Maven download the metadata of every
+# plugin group to find the plugin, and Central may answer them with 429.
 RUN --mount=type=bind,from=maven-repository,target=/tmp/maven-repository \
     mkdir -p /root/.m2/repository \
     && cp -R /tmp/maven-repository/. /root/.m2/repository/ \
-    && mvn --batch-mode --no-transfer-progress dependency:go-offline
+    && mvn --batch-mode --no-transfer-progress \
+      org.apache.maven.plugins:maven-dependency-plugin:go-offline
 
 COPY src ./src
 
 # Version of the JAR, for example 0.1.0 for a release; left empty, pom.xml decides.
 ARG VERSION
 RUN if [ -n "$VERSION" ]; then \
-      mvn --batch-mode --no-transfer-progress -DgenerateBackupPoms=false versions:set -DnewVersion="$VERSION"; \
+      mvn --batch-mode --no-transfer-progress -DgenerateBackupPoms=false \
+        org.codehaus.mojo:versions-maven-plugin:set -DnewVersion="$VERSION"; \
     fi \
     && mvn --batch-mode --no-transfer-progress -DskipTests package
 
