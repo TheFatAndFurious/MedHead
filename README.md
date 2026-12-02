@@ -737,8 +737,8 @@ Les étapes s'exécutent dans cet ordre :
 **Dépôt Maven de l'image.** Le Dockerfile commence par une étape
 `maven-repository`, vide par défaut : hors CI, Maven télécharge toutes les
 dépendances pendant la construction, comme avant. En CI, cette étape est
-remplacée par le dépôt Maven du runner, déjà rempli par le cache de
-`setup-java` :
+remplacée par le dépôt Maven du runner, déjà rempli par le cache Maven (voir
+plus bas) :
 
 ```bash
 docker build --build-context maven-repository="$HOME/.m2/repository" --tag medhead:ci .
@@ -753,16 +753,28 @@ construction de l'image de l'API : `e2e` avec le fichier
 [`docker-compose.ci.yaml`](docker-compose.ci.yaml) (`additional_contexts`),
 `publish` avec l'option `build-contexts` de `docker/build-push-action`.
 
-Deux précautions évitent de retomber sur Central :
+**Cache Maven.** Le dépôt Maven (`~/.m2/repository`) et la distribution du
+wrapper (`~/.m2/wrapper/dists`) sont mis en cache avec `actions/cache` :
+`backend-ci` les restaure et les enregistre, `e2e`, `publish` et `release` les
+restaurent seulement. Trois précautions évitent de retomber sur Central :
 
-- **Clé du cache Maven.** `setup-java` n'enregistre le cache que si sa clé
-  est nouvelle. Le `Dockerfile` fait partie de la clé, avec `pom.xml` et la
-  version du wrapper : quand ce dont l'image a besoin change, `backend-ci`
-  enregistre un cache complet, que `e2e` et `publish` restaurent.
+- **Clé du cache.** Un cache n'est enregistré que si sa clé est nouvelle. Le
+  `Dockerfile` fait partie de la clé, avec `pom.xml` et la version du wrapper :
+  quand ce dont l'image a besoin change, `backend-ci` enregistre un cache
+  complet, que `e2e` et `publish` restaurent.
+- **Cache précédent comme point de départ.** Quand la clé change, aucun cache
+  ne lui correspond encore : `restore-keys` restaure alors le cache le plus
+  récent, et seuls les nouveaux artefacts viennent de Central. Une pull
+  request voit ses propres caches et ceux de `master`. Les préfixes
+  `setup-java-…` et les chemins absolus (`/home/runner/…`) reprennent les
+  caches enregistrés auparavant par `setup-java` : un cache n'est restauré que
+  pour les mêmes chemins. Revers : les artefacts devenus inutiles restent dans
+  le cache ; supprimer les caches `maven-repository-*` depuis l'onglet
+  **Actions > Caches** repart d'un dépôt complet téléchargé une fois.
 - **Plugins nommés en entier.** Le Dockerfile et `backend-ci` appellent
   `org.apache.maven.plugins:maven-dependency-plugin:go-offline` et
-  `org.codehaus.mojo:versions-maven-plugin:set`, pas `dependency:go-offline`
-  ni `versions:set`. Un préfixe oblige Maven à rafraîchir les métadonnées de
+  `org.codehaus.mojo:versions-maven-plugin:set` (comme le job `release`), pas
+  `dependency:go-offline` ni `versions:set`. Un préfixe oblige Maven à rafraîchir les métadonnées de
   chaque groupe de plugins, périmées après 24 heures dans un cache restauré.
   Les versions viennent du parent Spring Boot.
 
