@@ -1,0 +1,10 @@
+# CI only, on top of docker-compose.yaml (COMPOSE_FILE of the e2e job): the API
+# build starts from the runner's Maven repository, restored by setup-java,
+# instead of downloading everything again from Maven Central (HTTP 429 on the
+# IP addresses shared by GitHub runners). See the maven-repository stage of the
+# Dockerfile.
+services:
+  api:
+    build:
+      additional_contexts:
+        maven-repository: ${HOME}/.m2/repository
