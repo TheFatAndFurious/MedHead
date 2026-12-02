@@ -54,19 +54,34 @@ jobs:
         with:
           persist-credentials: false
 
-      # The cache is saved only when its key is new. The Dockerfile is part of
-      # the key so that a change to what the image build needs saves a new
-      # cache, which e2e and publish then restore for the API image.
-      - name: Set up Java 21 and the Maven cache
+      - name: Set up Java 21
         uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
-          cache: maven
-          cache-dependency-path: |
-            pom.xml
-            .mvn/wrapper/maven-wrapper.properties
-            Dockerfile
+
+      # Maven cache (README, "Cache Maven"). The cache is saved only when its
+      # key is new; the Dockerfile is part of the key so that a change to what
+      # the image build needs saves a new cache, which e2e and publish restore.
+      # On a new key, restore-keys start from the latest cache, so that only
+      # the new artifacts come from Maven Central. The setup-java prefixes and
+      # the absolute paths, the ones setup-java used, take over its caches.
+      - name: Restore and save the Maven repository
+        uses: actions/cache@v6
+        with:
+          path: /home/runner/.m2/repository
+          key: maven-repository-${{ runner.os }}-${{ hashFiles('pom.xml', '.mvn/wrapper/maven-wrapper.properties', 'Dockerfile') }}
+          restore-keys: |
+            maven-repository-${{ runner.os }}-
+            setup-java-Linux-x64-maven-
+
+      - name: Restore and save the Maven wrapper distribution
+        uses: actions/cache@v6
+        with:
+          path: /home/runner/.m2/wrapper/dists
+          key: maven-wrapper-${{ runner.os }}-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}
+          restore-keys: |
+            setup-java-Linux-x64-maven-wrapper-
 
       - name: Start PostGIS TLS and Redis TLS
         run: docker compose -f docker-compose.test.yaml up --build -d --wait --wait-timeout 120
@@ -207,16 +222,14 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
 
       # Only restores the Maven repository saved by backend-ci, for the API image.
-      - name: Restore the Maven cache
-        uses: actions/setup-java@v6
+      - name: Restore the Maven repository
+        uses: actions/cache/restore@v6
         with:
-          distribution: temurin
-          java-version: '21'
-          cache: maven
-          cache-dependency-path: |
-            pom.xml
-            .mvn/wrapper/maven-wrapper.properties
-            Dockerfile
+          path: /home/runner/.m2/repository
+          key: maven-repository-${{ runner.os }}-${{ hashFiles('pom.xml', '.mvn/wrapper/maven-wrapper.properties', 'Dockerfile') }}
+          restore-keys: |
+            maven-repository-${{ runner.os }}-
+            setup-java-Linux-x64-maven-
 
       # Only the long-running services are awaited: --wait counts the one-shot
       # seed service, which exits once done, as a failure. The E2E global setup
@@ -307,17 +320,15 @@ jobs:
 
       # API image only: restores the Maven repository saved by backend-ci and
       # passes it to the build (maven-repository stage of the Dockerfile).
-      - name: Restore the Maven cache
+      - name: Restore the Maven repository
         if: matrix.image == 'medhead-api'
-        uses: actions/setup-java@v6
+        uses: actions/cache/restore@v6
         with:
-          distribution: temurin
-          java-version: '21'
-          cache: maven
-          cache-dependency-path: |
-            pom.xml
-            .mvn/wrapper/maven-wrapper.properties
-            Dockerfile
+          path: /home/runner/.m2/repository
+          key: maven-repository-${{ runner.os }}-${{ hashFiles('pom.xml', '.mvn/wrapper/maven-wrapper.properties', 'Dockerfile') }}
+          restore-keys: |
+            maven-repository-${{ runner.os }}-
+            setup-java-Linux-x64-maven-
 
       - name: Compute the additional build contexts
         id: contexts
@@ -381,17 +392,31 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: maven
-          cache-dependency-path: |
-            pom.xml
-            .mvn/wrapper/maven-wrapper.properties
-            Dockerfile
 
-      # The tests already passed in backend-ci for this commit.
+      # Restore only: the caches are saved by backend-ci.
+      - name: Restore the Maven repository
+        uses: actions/cache/restore@v6
+        with:
+          path: /home/runner/.m2/repository
+          key: maven-repository-${{ runner.os }}-${{ hashFiles('pom.xml', '.mvn/wrapper/maven-wrapper.properties', 'Dockerfile') }}
+          restore-keys: |
+            maven-repository-${{ runner.os }}-
+            setup-java-Linux-x64-maven-
+
+      - name: Restore the Maven wrapper distribution
+        uses: actions/cache/restore@v6
+        with:
+          path: /home/runner/.m2/wrapper/dists
+          key: maven-wrapper-${{ runner.os }}-${{ hashFiles('.mvn/wrapper/maven-wrapper.properties') }}
+          restore-keys: |
+            setup-java-Linux-x64-maven-wrapper-
+
+      # The tests already passed in backend-ci for this commit. The plugin is
+      # named in full, as in the Dockerfile: see the comment there.
       - name: Build the JAR with the tag version
         run: |
           ./mvnw --batch-mode --no-transfer-progress -DgenerateBackupPoms=false \
-            versions:set -DnewVersion="${GITHUB_REF_NAME#v}"
+            org.codehaus.mojo:versions-maven-plugin:set -DnewVersion="${GITHUB_REF_NAME#v}"
           ./mvnw --batch-mode --no-transfer-progress -DskipTests clean package
 
       - name: Create the GitHub Release
