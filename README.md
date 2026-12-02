@@ -665,8 +665,10 @@ Les étapes s'exécutent dans cet ordre :
    après démarrage est limitée à 120 secondes.
 3. Copier les certificats publics de PostgreSQL et de Redis dans
    `.local/postgres-tests/ca.crt` et `.local/redis-tests/ca.crt`.
-4. Exécuter `clean verify` avec les deux propriétés d'intégration activées :
-   les tests unitaires et d'intégration sont exécutés, puis le JAR est créé.
+4. Exécuter `dependency:go-offline clean verify` avec les deux propriétés
+   d'intégration activées : les tests unitaires et d'intégration sont exécutés,
+   puis le JAR est créé. `dependency:go-offline` complète le dépôt Maven du
+   runner avec ce que la construction de l'image utilise (voir l'étape 6).
 5. Vérifier les rapports JUnit de `DatabaseTlsIntegrationTest`,
    `HospitalCatalogIntegrationTest`, `BedReservationIntegrationTest`,
    `OutboxPublicationIntegrationTest` et de la suite d'acceptation Cucumber
@@ -676,6 +678,27 @@ Les étapes s'exécutent dans cet ordre :
    des échecs ou des erreurs.
 6. Construire l'image `medhead:ci` avec le Dockerfile du dépôt. Sa construction
    intervient seulement après la réussite des tests et du contrôle des rapports.
+   Elle part du dépôt Maven du runner (voir ci-dessous) et n'a plus rien à
+   télécharger.
+
+**Dépôt Maven de l'image.** Le Dockerfile commence par une étape
+`maven-repository`, vide par défaut : hors CI, Maven télécharge toutes les
+dépendances pendant la construction, comme avant. En CI, cette étape est
+remplacée par le dépôt Maven du runner, déjà rempli par le cache de
+`setup-java` :
+
+```bash
+docker build --build-context maven-repository="$HOME/.m2/repository" --tag medhead:ci .
+```
+
+Sans cela, chaque construction de l'image retéléchargeait toutes les
+dépendances depuis Maven Central, jusqu'à trois fois par pipeline
+(`backend-ci`, `e2e`, `publish`). Les runners GitHub partagent leurs adresses
+IP, et Central finissait par répondre `429 Too Many Requests` (#44). Les jobs
+`e2e` et `publish` restaurent le même cache Maven et le passent à la
+construction de l'image de l'API : `e2e` avec le fichier
+[`docker-compose.ci.yaml`](docker-compose.ci.yaml) (`additional_contexts`),
+`publish` avec l'option `build-contexts` de `docker/build-push-action`.
 
 Chaque exécution utilise un nom de projet Compose contenant l'identifiant
 de l'exécution et son numéro de tentative, pour isoler ses conteneurs et
@@ -780,10 +803,13 @@ reste en `-SNAPSHOT` ; la passer à la version suivante (par exemple
 
 Le job `e2e` démarre après la réussite de `frontend-ci` et de `backend-ci`. Il
 est limité à 25 minutes et utilise un nom de projet Compose propre à
-l'exécution. Il copie `.env.example` dans `.env`, construit et démarre la stack
-de démonstration avec `docker compose up --build -d --wait --wait-timeout 300
-api frontend`, installe les dépendances et Chromium, puis lance
-`npm run test:e2e` (voir « Tests de bout en bout » ci-dessus). Le nettoyage
+l'exécution. Il restaure le cache Maven, copie `.env.example` dans `.env`,
+construit et démarre la stack de démonstration avec `docker compose up --build
+-d --wait --wait-timeout 300 api frontend`, installe les dépendances et
+Chromium, puis lance
+`npm run test:e2e` (voir « Tests de bout en bout » ci-dessus). Ses commandes
+Compose chargent aussi `docker-compose.ci.yaml` (variable `COMPOSE_FILE`), qui
+donne le dépôt Maven du runner à la construction de l'API. Le nettoyage
 `docker compose down --volumes --remove-orphans` s'exécute toujours.
 
 | Artefact | Contenu | Disponibilité |
