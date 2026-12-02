@@ -54,6 +54,9 @@ jobs:
         with:
           persist-credentials: false
 
+      # The cache is saved only when its key is new. The Dockerfile is part of
+      # the key so that a change to what the image build needs saves a new
+      # cache, which e2e and publish then restore for the API image.
       - name: Set up Java 21 and the Maven cache
         uses: actions/setup-java@v6
         with:
@@ -63,6 +66,7 @@ jobs:
           cache-dependency-path: |
             pom.xml
             .mvn/wrapper/maven-wrapper.properties
+            Dockerfile
 
       - name: Start PostGIS TLS and Redis TLS
         run: docker compose -f docker-compose.test.yaml up --build -d --wait --wait-timeout 120
@@ -75,15 +79,16 @@ jobs:
           docker compose -f docker-compose.test.yaml cp \
             redis:/tls/ca.crt .local/redis-tests/ca.crt
 
-      # dependency:go-offline also fetches what the Docker build runs (the
-      # dependency plugin itself), so that the image needs nothing from Central.
+      # go-offline also fetches what the Docker build runs (the dependency
+      # plugin itself), so that the image needs nothing from Central. The
+      # plugin is named in full, as in the Dockerfile: see the comment there.
       - name: Run all tests and package the application
         id: maven
         run: |
           ./mvnw --batch-mode --no-transfer-progress \
             -Dmedhead.integration-tests=true \
             -Dmedhead.redis-integration-tests=true \
-            dependency:go-offline clean verify
+            org.apache.maven.plugins:maven-dependency-plugin:go-offline clean verify
 
       - name: Verify that all integration suites ran
         run: |
@@ -211,6 +216,7 @@ jobs:
           cache-dependency-path: |
             pom.xml
             .mvn/wrapper/maven-wrapper.properties
+            Dockerfile
 
       # Only the long-running services are awaited: --wait counts the one-shot
       # seed service, which exits once done, as a failure. The E2E global setup
@@ -311,6 +317,7 @@ jobs:
           cache-dependency-path: |
             pom.xml
             .mvn/wrapper/maven-wrapper.properties
+            Dockerfile
 
       - name: Compute the additional build contexts
         id: contexts
@@ -378,6 +385,7 @@ jobs:
           cache-dependency-path: |
             pom.xml
             .mvn/wrapper/maven-wrapper.properties
+            Dockerfile
 
       # The tests already passed in backend-ci for this commit.
       - name: Build the JAR with the tag version

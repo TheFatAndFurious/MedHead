@@ -708,9 +708,9 @@ Les étapes s'exécutent dans cet ordre :
    après démarrage est limitée à 120 secondes.
 3. Copier les certificats publics de PostgreSQL et de Redis dans
    `.local/postgres-tests/ca.crt` et `.local/redis-tests/ca.crt`.
-4. Exécuter `dependency:go-offline clean verify` avec les deux propriétés
+4. Exécuter `go-offline clean verify` avec les deux propriétés
    d'intégration activées : les tests unitaires et d'intégration sont exécutés,
-   puis le JAR est créé. `dependency:go-offline` complète le dépôt Maven du
+   puis le JAR est créé. `go-offline` complète le dépôt Maven du
    runner avec ce que la construction de l'image utilise (voir l'étape 6).
 5. Vérifier les rapports JUnit de `DatabaseTlsIntegrationTest`,
    `HospitalCatalogIntegrationTest`, `BedReservationIntegrationTest`,
@@ -742,6 +742,19 @@ IP, et Central finissait par répondre `429 Too Many Requests` (#44). Les jobs
 construction de l'image de l'API : `e2e` avec le fichier
 [`docker-compose.ci.yaml`](docker-compose.ci.yaml) (`additional_contexts`),
 `publish` avec l'option `build-contexts` de `docker/build-push-action`.
+
+Deux précautions évitent de retomber sur Central :
+
+- **Clé du cache Maven.** `setup-java` n'enregistre le cache que si sa clé
+  est nouvelle. Le `Dockerfile` fait partie de la clé, avec `pom.xml` et la
+  version du wrapper : quand ce dont l'image a besoin change, `backend-ci`
+  enregistre un cache complet, que `e2e` et `publish` restaurent.
+- **Plugins nommés en entier.** Le Dockerfile et `backend-ci` appellent
+  `org.apache.maven.plugins:maven-dependency-plugin:go-offline` et
+  `org.codehaus.mojo:versions-maven-plugin:set`, pas `dependency:go-offline`
+  ni `versions:set`. Un préfixe oblige Maven à rafraîchir les métadonnées de
+  chaque groupe de plugins, périmées après 24 heures dans un cache restauré.
+  Les versions viennent du parent Spring Boot.
 
 Chaque exécution utilise un nom de projet Compose contenant l'identifiant
 de l'exécution et son numéro de tentative, pour isoler ses conteneurs et
