@@ -1,5 +1,22 @@
 # MedHead
 
+## Prérequis
+
+| Outil | Version | Utilisé pour |
+| --- | --- | --- |
+| Docker avec le plugin Compose | Compose 2.24.4 ou plus | Démonstration, tests d'intégration, E2E et de charge, images |
+| JDK | 21 (version de la CI) | Tests et JAR de l'API ; le Maven Wrapper `./mvnw` installe Maven |
+| Node.js et npm | Node 24 | Tests E2E Playwright (les vérifications du front tournent aussi dans Docker) |
+| Python 3 et k6 | — | Tests de charge ([guide](tests/performance/README.md)) |
+
+La démonstration utilise les ports `5432`, `8080`, `5173` et `8180`, et les
+tests d'intégration les ports `55432` et `56379`.
+
+Le Compose de démonstration porte le nom de projet `medhead`. Sur une machine où
+cette stack a déjà tourné, `docker compose up` réutilise ses volumes (données,
+realm Keycloak). Pour repartir de zéro, lancer d'abord `docker compose down -v`,
+qui supprime ces données, ou définir un autre `COMPOSE_PROJECT_NAME`.
+
 ## Démarrage avec Docker
 
 Créer le fichier de configuration locale :
@@ -117,6 +134,48 @@ l'hôpital, `reservationId`, `reservedAt` et le nombre de lits disponibles
 reste inchangée. Des critères invalides ou une spécialité inconnue renvoient
 `400 Bad Request` ; l'absence de lit disponible renvoie `404 Not Found`.
 
+### Réservation selon le trajet routier
+
+`POST /api/v1/hospitals/reservations/by-road` accepte les mêmes coordonnées,
+la même spécialité et le même rôle `REGULATEUR`. PostgreSQL filtre les hôpitaux
+selon la spécialité et les lits libres. OSRM calcule les trajets depuis les
+coordonnées reçues et MedHead classe les hôpitaux par durée estimée en voiture.
+La réponse contient la distance **routière** en mètres dans `distanceMeters`
+et la durée en secondes dans `travelDurationSeconds`. L'appel à OSRM se fait
+avant la transaction de réservation. La clé d'idempotence couvre aussi le
+choix de la route.
+
+- `404 Not Found` indique qu'aucun lit n'est disponible.
+- `422 Unprocessable Content` avec `urn:problem:no-road-route` indique
+  qu'aucun hôpital éligible n'est joignable par le réseau routier chargé.
+- `503 Service Unavailable` avec `urn:problem:road-routing-unavailable`
+  indique qu'OSRM est indisponible ou que sa réponse est inexploitable.
+  Le client peut alors choisir explicitement la route PostGIS.
+
+Pour démarrer OSRM localement, préparer une fois le réseau routier du Grand
+Londres. Le graphe prend en charge des coordonnées libres dans la zone
+couverte. L'origine et les hôpitaux doivent se trouver à moins de 1 km du
+segment routier utilisé. Le profil voiture standard utilise des durées sans
+trafic en direct.
+
+```bash
+mkdir -p .local/osrm
+curl --fail --location \
+  --output .local/osrm/london.osm.pbf \
+  https://download.geofabrik.de/europe/united-kingdom/england/greater-london-latest.osm.pbf
+
+MEDHEAD_OSRM_IMAGE=ghcr.io/project-osrm/osrm-backend@sha256:e1929ae2818226284d7ef007329098a30851c11528ab3712bc9c8d68da78278b
+docker run --rm -v "$PWD/.local/osrm:/data" --entrypoint /bin/sh "$MEDHEAD_OSRM_IMAGE" \
+  -ec 'osrm-extract -t 4 -p /opt/car.lua /data/london.osm.pbf && osrm-contract -t 4 /data/london.osrm'
+
+docker compose -f docker-compose.yaml -f docker-compose.osrm.yaml up --build -d
+```
+
+Les données routières proviennent des
+[contributeurs OpenStreetMap](https://www.openstreetmap.org/copyright).
+Avec une API lancée hors de Docker, `MEDHEAD_OSRM_URL` définit l'adresse
+du serveur OSRM et vaut `http://localhost:5000` par défaut.
+
 ### Idempotence des demandes
 
 L'en-tête `Idempotency-Key` est obligatoire : le client génère un UUID par
@@ -159,8 +218,9 @@ Une seule transaction PostgreSQL effectue les quatre écritures :
 
 La décrémentation est conditionnelle (`available_beds > 0`) et verrouille la
 ligne de l'hôpital jusqu'à la fin de la transaction. Si une demande concurrente
-a pris le dernier lit entre la recherche et la mise à jour, le service relance
-la recherche pour réserver dans le prochain hôpital disponible. Une erreur,
+a pris le dernier lit entre la recherche et la mise à jour, le service cherche
+le prochain hôpital disponible. La route PostGIS relance sa requête de proximité.
+La route routière passe au candidat suivant dans le classement OSRM. Une erreur,
 y compris à l'insertion de l'outbox ou de la demande, annule toutes les écritures.
 
 L'outbox contient un UUID d'événement, le type, l'UUID de réservation
@@ -606,6 +666,30 @@ unset COMPOSE_PROJECT_NAME
 `npm test` ne lance pas ces tests : il se limite aux tests unitaires de
 `frontend/tests/`.
 
+### Tests du front-end
+
+Les tests unitaires (`node:test`) et la vérification des types tournent dans
+l'image de développement du front, sans Node sur la machine hôte (détails dans
+le [guide du front-end](frontend/README.md#vérifications)) :
+
+```bash
+docker compose -f docker-compose.yaml -f docker-compose.dev.yaml run --build --rm --no-deps frontend npm test
+docker compose -f docker-compose.yaml -f docker-compose.dev.yaml run --build --rm --no-deps frontend npm run check
+```
+
+### Construire les artefacts
+
+| Artefact | Commande | Résultat |
+| --- | --- | --- |
+| JAR de l'API | `./mvnw -DskipTests clean package` | `target/medhead-0.1.0-SNAPSHOT.jar` |
+| JAR testé, comme en CI | `clean verify` avec les tests d'intégration (voir [Reproduire les étapes principales en local](#reproduire-les-étapes-principales-en-local)) | Même JAR, après les tests unitaires, d'intégration et d'acceptation |
+| Image de l'API | `docker build --tag medhead:ci .` | Image locale `medhead:ci` |
+| Image du front-end | `docker compose build frontend` | Image locale `medhead-frontend:runtime` |
+
+Le Dockerfile de l'API recompile le code : l'image ne dépend pas d'un JAR
+construit au préalable. Les artefacts versionnés (images GHCR et JAR des
+releases) sont produits par la CI, décrite ci-dessous.
+
 ## Intégration continue
 
 Le workflow GitHub Actions [Backend CI](.github/workflows/ci.yml) exécute trois
@@ -634,8 +718,10 @@ Les étapes s'exécutent dans cet ordre :
    après démarrage est limitée à 120 secondes.
 3. Copier les certificats publics de PostgreSQL et de Redis dans
    `.local/postgres-tests/ca.crt` et `.local/redis-tests/ca.crt`.
-4. Exécuter `clean verify` avec les deux propriétés d'intégration activées :
-   les tests unitaires et d'intégration sont exécutés, puis le JAR est créé.
+4. Exécuter `dependency:go-offline clean verify` avec les deux propriétés
+   d'intégration activées : les tests unitaires et d'intégration sont exécutés,
+   puis le JAR est créé. `dependency:go-offline` complète le dépôt Maven du
+   runner avec ce que la construction de l'image utilise (voir l'étape 6).
 5. Vérifier les rapports JUnit de `DatabaseTlsIntegrationTest`,
    `HospitalCatalogIntegrationTest`, `BedReservationIntegrationTest`,
    `OutboxPublicationIntegrationTest` et de la suite d'acceptation Cucumber
@@ -645,6 +731,27 @@ Les étapes s'exécutent dans cet ordre :
    des échecs ou des erreurs.
 6. Construire l'image `medhead:ci` avec le Dockerfile du dépôt. Sa construction
    intervient seulement après la réussite des tests et du contrôle des rapports.
+   Elle part du dépôt Maven du runner (voir ci-dessous) et n'a plus rien à
+   télécharger.
+
+**Dépôt Maven de l'image.** Le Dockerfile commence par une étape
+`maven-repository`, vide par défaut : hors CI, Maven télécharge toutes les
+dépendances pendant la construction, comme avant. En CI, cette étape est
+remplacée par le dépôt Maven du runner, déjà rempli par le cache de
+`setup-java` :
+
+```bash
+docker build --build-context maven-repository="$HOME/.m2/repository" --tag medhead:ci .
+```
+
+Sans cela, chaque construction de l'image retéléchargeait toutes les
+dépendances depuis Maven Central, jusqu'à trois fois par pipeline
+(`backend-ci`, `e2e`, `publish`). Les runners GitHub partagent leurs adresses
+IP, et Central finissait par répondre `429 Too Many Requests` (#44). Les jobs
+`e2e` et `publish` restaurent le même cache Maven et le passent à la
+construction de l'image de l'API : `e2e` avec le fichier
+[`docker-compose.ci.yaml`](docker-compose.ci.yaml) (`additional_contexts`),
+`publish` avec l'option `build-contexts` de `docker/build-push-action`.
 
 Chaque exécution utilise un nom de projet Compose contenant l'identifiant
 de l'exécution et son numéro de tentative, pour isoler ses conteneurs et
@@ -696,9 +803,10 @@ Seul ce job dispose de la permission `contents: write`.
 
 #### Retrouver le commit d'un artefact
 
-Chaque JAR contient `git.properties` (commit, branche) et
-`META-INF/build-info.properties` (version). L'API les expose sans
-authentification, en lecture seule, sur `/actuator/info` :
+Chaque JAR construit depuis un clone Git contient `git.properties` (commit,
+branche) et `META-INF/build-info.properties` (version). L'API les expose sans
+authentification, en lecture seule, sur `/actuator/info`. Pour un JAR lancé
+hors Docker (`java -jar target/medhead-0.1.0-SNAPSHOT.jar`) :
 
 ```bash
 curl -s http://localhost:8080/actuator/info
@@ -709,10 +817,17 @@ curl -s http://localhost:8080/actuator/info
  "build":{"artifact":"medhead","name":"MedHead","time":"…","version":"0.1.0-SNAPSHOT","group":"com.example"}}
 ```
 
+Dans la stack Docker, la même commande renvoie `"git":{}` et seulement la
+partie `build` (voir ci-dessous) : le commit d'une image se lit dans ses labels.
+
 Les images portent les labels OCI `org.opencontainers.image.revision` (SHA
-complet), `.version`, `.created` et `.source` :
+complet), `.version`, `.created` et `.source`. Elles sont publiées pour
+`linux/amd64` uniquement : sur un Mac à processeur Apple, préciser la
+plateforme au téléchargement, sinon Docker répond `no matching manifest for
+linux/arm64/v8`.
 
 ```bash
+docker pull --platform linux/amd64 ghcr.io/thefatandfurious/medhead-api:master
 docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' \
   ghcr.io/thefatandfurious/medhead-api:master
 ```
@@ -741,10 +856,13 @@ reste en `-SNAPSHOT` ; la passer à la version suivante (par exemple
 
 Le job `e2e` démarre après la réussite de `frontend-ci` et de `backend-ci`. Il
 est limité à 25 minutes et utilise un nom de projet Compose propre à
-l'exécution. Il copie `.env.example` dans `.env`, construit et démarre la stack
-de démonstration avec `docker compose up --build -d --wait --wait-timeout 300
-api frontend`, installe les dépendances et Chromium, puis lance
-`npm run test:e2e` (voir « Tests de bout en bout » ci-dessus). Le nettoyage
+l'exécution. Il restaure le cache Maven, copie `.env.example` dans `.env`,
+construit et démarre la stack de démonstration avec `docker compose up --build
+-d --wait --wait-timeout 300 api frontend`, installe les dépendances et
+Chromium, puis lance
+`npm run test:e2e` (voir « Tests de bout en bout » ci-dessus). Ses commandes
+Compose chargent aussi `docker-compose.ci.yaml` (variable `COMPOSE_FILE`), qui
+donne le dépôt Maven du runner à la construction de l'API. Le nettoyage
 `docker compose down --volumes --remove-orphans` s'exécute toujours.
 
 | Artefact | Contenu | Disponibilité |
@@ -921,9 +1039,10 @@ impose :
 
 - **pull request obligatoire** : aucun push direct sur `master`, y compris
   pour les administrateurs ;
-- **contrôles requis** : `frontend-ci` et `backend-ci`, puis `e2e` dès que ce
-  job existe ([#23](https://github.com/TheFatAndFurious/MedHead/issues/23)) ;
-  une PR dont un contrôle est rouge ou en cours ne peut pas être fusionnée ;
+- **contrôles requis** : `frontend-ci`, `backend-ci` et `e2e` ; une PR dont un
+  contrôle est rouge ou en cours ne peut pas être fusionnée ;
+- **historique protégé** : ni suppression de `master`, ni réécriture
+  (`push --force`) ;
 - la fusion est faite par le relecteur, après relecture de la PR.
 
 ### Stratégie de fusion : merge commit
@@ -962,7 +1081,7 @@ git push origin v0.1.0
 
 Le push d'un tag `v*` déclenche la publication des artefacts versionnés
 (images Docker et release GitHub), décrite dans la section
-[Intégration continue](#intégration-continue) ; ces jobs sont ajoutés par
+[Intégration continue](#intégration-continue) ; ces jobs ont été ajoutés par
 [#21](https://github.com/TheFatAndFurious/MedHead/issues/21). Un tag publié
 n'est jamais déplacé : une erreur se corrige par une nouvelle version.
 

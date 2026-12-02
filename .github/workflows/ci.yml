@@ -75,13 +75,15 @@ jobs:
           docker compose -f docker-compose.test.yaml cp \
             redis:/tls/ca.crt .local/redis-tests/ca.crt
 
+      # dependency:go-offline also fetches what the Docker build runs (the
+      # dependency plugin itself), so that the image needs nothing from Central.
       - name: Run all tests and package the application
         id: maven
         run: |
           ./mvnw --batch-mode --no-transfer-progress \
             -Dmedhead.integration-tests=true \
             -Dmedhead.redis-integration-tests=true \
-            clean verify
+            dependency:go-offline clean verify
 
       - name: Verify that all integration suites ran
         run: |
@@ -115,8 +117,13 @@ jobs:
               print(f"{name}: {tests} tests passed, none skipped")
           PY
 
+      # The image starts from the Maven repository filled by the step above:
+      # Maven Central answers 429 to builds that download everything again.
       - name: Build the Docker image
-        run: docker build --tag medhead:ci .
+        run: |
+          docker build \
+            --build-context maven-repository="$HOME/.m2/repository" \
+            --tag medhead:ci .
 
       - name: Upload test reports
         if: ${{ always() && steps.checkout.outcome == 'success' }}
@@ -175,6 +182,8 @@ jobs:
     timeout-minutes: 25
     env:
       COMPOSE_PROJECT_NAME: medhead-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+      # docker-compose.ci.yaml gives the API build the runner's Maven repository.
+      COMPOSE_FILE: docker-compose.yaml:docker-compose.ci.yaml
     defaults:
       run:
         shell: bash
@@ -192,12 +201,24 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
+      # Only restores the Maven repository saved by backend-ci, for the API image.
+      - name: Restore the Maven cache
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: |
+            pom.xml
+            .mvn/wrapper/maven-wrapper.properties
+
       # Only the long-running services are awaited: --wait counts the one-shot
       # seed service, which exits once done, as a failure. The E2E global setup
       # loads the demo data with reset-seed instead.
       - name: Start the demo stack
         run: |
           cp .env.example .env
+          mkdir -p "$HOME/.m2/repository"
           docker compose up --build -d --wait --wait-timeout 300 api frontend
 
       - name: Install the dependencies and Chromium
@@ -278,6 +299,29 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "build-date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
+      # API image only: restores the Maven repository saved by backend-ci and
+      # passes it to the build (maven-repository stage of the Dockerfile).
+      - name: Restore the Maven cache
+        if: matrix.image == 'medhead-api'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: |
+            pom.xml
+            .mvn/wrapper/maven-wrapper.properties
+
+      - name: Compute the additional build contexts
+        id: contexts
+        run: |
+          if [[ "$IMAGE" == medhead-api ]]; then
+            mkdir -p "$HOME/.m2/repository"
+            echo "build-contexts=maven-repository=$HOME/.m2/repository" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          IMAGE: ${{ matrix.image }}
+
       - uses: docker/setup-buildx-action@v4
 
       - uses: docker/login-action@v4
@@ -303,6 +347,7 @@ jobs:
         with:
           context: ${{ matrix.context }}
           target: ${{ matrix.target }}
+          build-contexts: ${{ steps.contexts.outputs.build-contexts }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           build-args: |

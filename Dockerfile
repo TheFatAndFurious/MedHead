@@ -1,9 +1,18 @@
+# Maven repository to start from, empty by default: Maven downloads everything.
+# The CI replaces it with the runner's repository, already filled by its Maven
+# cache (--build-context maven-repository=$HOME/.m2/repository), because Maven
+# Central rate-limits the IP addresses shared by GitHub runners (HTTP 429).
+FROM scratch AS maven-repository
+
 FROM maven:3.9.16-eclipse-temurin-21 AS build
 
 WORKDIR /workspace
 
 COPY pom.xml ./
-RUN mvn --batch-mode --no-transfer-progress dependency:go-offline
+RUN --mount=type=bind,from=maven-repository,target=/tmp/maven-repository \
+    mkdir -p /root/.m2/repository \
+    && cp -R /tmp/maven-repository/. /root/.m2/repository/ \
+    && mvn --batch-mode --no-transfer-progress dependency:go-offline
 
 COPY src ./src
 
